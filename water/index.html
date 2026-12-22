@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Вода</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; }
+  body {
+    background: #171717; color: #ececea; overflow: hidden; touch-action: none;
+    font: 14.5px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  main {
+    position: absolute; top: 35.8%; left: 50%; transform: translateX(-50%);
+    width: min(655px, calc(100% - 32px));
+  }
+  h1 {
+    display: flex; align-items: center; justify-content: center; gap: 10px; height: 38px; margin-bottom: 25px;
+    font: 400 clamp(22px, 5vw, 31px)/1.2 ui-serif, "New York", Georgia, serif;
+    user-select: none; -webkit-user-select: none; cursor: default;
+  }
+  h1 svg { flex: none; width: 33px; height: 33px; stroke: #d97757; stroke-width: 2.8; stroke-linecap: round; }
+  #box {
+    position: relative; height: 101px; border-radius: 17px; background: #282828;
+    box-shadow: inset 0 0 0 1px #343434;
+  }
+  textarea {
+    display: block; width: 100%; height: 62px; padding: 11px 16px 0; border: 0; outline: 0; resize: none;
+    background: none; color: inherit; font: inherit; caret-color: #ececea;
+  }
+  textarea::placeholder { color: #858583; }
+  #icons { position: absolute; inset: auto 14px 13px; display: flex; gap: 20px; pointer-events: none; }
+  #icons svg { width: 16px; height: 16px; }
+  #icons svg:first-child { margin-right: auto; }
+  svg.line { display: block; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; }
+  #toggle {
+    position: absolute; top: 6px; right: 6px; z-index: 2; padding: 7px;
+    border: 0; border-radius: 8px; background: none; color: inherit; cursor: pointer;
+  }
+  #toggle:hover { background: #282828; }
+  #toggle:focus-visible { outline: 2px solid #d97757; }
+  #toggle[aria-pressed="false"] { color: #858583; }
+  #toggle svg { width: 18px; height: 18px; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  body.hand { cursor: grab; }
+  body.hand h1 { cursor: inherit; }
+</style>
+</head>
+<body>
+<button id="toggle" aria-label="Вода" title="Вода">
+  <svg class="line" viewBox="0 0 18 18"><path d="M9 1.8C6.2 5.4 4 8 4 11a5 5 0 0 0 10 0c0-3-2.2-5.6-5-9.2zM6.6 11.4A2.5 2.5 0 0 0 9 13.7"/></svg>
+</button>
+<main>
+  <h1><svg viewBox="0 0 34 34" aria-hidden="true" id="star"></svg><span>С праздниками</span></h1>
+  <div id="box">
+    <textarea placeholder="Чем могу помочь?" aria-label="Поле для текста" spellcheck="false"></textarea>
+    <div id="icons" aria-hidden="true">
+      <svg class="line" viewBox="0 0 16 16"><path d="M8 2v12M2 8h12"/></svg>
+      <svg class="line" viewBox="0 0 16 16"><rect x="5.3" y="1" width="5.4" height="9" rx="2.7"/><path d="M2.7 7.6a5.3 5.3 0 0 0 10.6 0M8 13v2.2"/></svg>
+      <svg class="line" viewBox="0 0 16 16"><path d="M1.5 7v2M4.7 5v6M8 2v12M11.3 5v6M14.5 7v2"/></svg>
+    </div>
+  </div>
+</main>
+<canvas id="water"></canvas>
+
+<script>
+'use strict';
+
+// ---------- Настройки ----------
+const CFG = {
+  flow: 26,             // ширина струи, px
+  pour: 480,            // начальная скорость струи, px/с
+  wander: 0.2,          // насколько струя гуляет влево-вправо (доля ширины поля)
+  gravity: 1000,        // px/с²
+  // gap, reach и blob подобраны вместе: менять их лучше одновременно
+  gap: 4.6,             // расстояние между частицами в струе, px
+  blob: 19,             // размер пятна, которым рисуется частица, px
+  reach: 11.5,            // радиус взаимодействия частиц воды, px
+  rest: 3.3,            // плотность покоя
+  stiff: 0.16,          // упругость
+  near: 0.34,           // отталкивание вблизи: не даёт частицам слипаться
+  viscosity: 0.05,      // вязкость
+  cling: 700,           // прилипание к стенкам поля, px/с²
+  splash: 0.05,         // доля частиц, которые отскакивают брызгами при сильном ударе
+  hand: 24,             // радиус руки, px
+  dryAfter: 3,          // через сколько секунд после выключения высыхает лужица
+  max: 4000,            // предел числа частиц
+};
+const DT = 1 / 120, TAU = Math.PI * 2;
+
+const canvas = document.getElementById('water');
+const boxEl = document.getElementById('box');
+const toggle = document.getElementById('toggle');
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const rand = (a, b) => a + Math.random() * (b - a);
+const len = (x, y) => Math.sqrt(x * x + y * y);           // в горячих циклах заметно быстрее Math.hypot
+
+let W = 0, H = 0, box = { x: 0, y: 0, w: 0, h: 0, r: 0 };
+let on = false, time = 0, owed = 0, dry = 0;
+
+// ---------- Частицы ----------
+const N = CFG.max;
+let n = 0;
+const X = new Float32Array(N), Y = new Float32Array(N), PX = new Float32Array(N), PY = new Float32Array(N);
+// PX, PY — положение в начале шага
+const VX = new Float32Array(N), VY = new Float32Array(N), FOAM = new Float32Array(N);
+const next = new Int32Array(N);
+let head = new Int32Array(1), cols = 1, rows = 1;
+const nearIdx = new Int32Array(256), nearQ = new Float32Array(256);
+
+function spawn(x, y, vx, vy) {
+  if (n >= N) return;
+  X[n] = x; Y[n] = y; VX[n] = vx; VY[n] = vy; FOAM[n] = 0; n++;
+}
+function drop(i) {
+  n--;
+  for (const a of [X, Y, VX, VY, FOAM]) a[i] = a[n];
+}
+
+function pour() {
+  owed += CFG.pour * DT / CFG.gap;
+  while (owed >= 1) {
+    owed--;
+    const cx = box.x + box.w * (0.5 + CFG.wander * Math.sin(time * 0.35) + 0.03 * Math.sin(time * 1.3));
+    const across = Math.round(CFG.flow / CFG.gap);
+    for (let k = 0; k < across; k++) {
+      spawn(cx + (k - (across - 1) / 2) * CFG.gap + rand(-1, 1), -14 - owed * CFG.gap + rand(-1, 1), rand(-8, 8), CFG.pour);
+    }
+  }
+}
+
+const MARGIN = 100;      // запас сетки за краями окна; частицы удаляются раньше, чем выйдут за него
+
+// Сетка: ищем соседей только в ближайших клетках
+function hash() {
+  const s = CFG.reach;
+  cols = Math.ceil((W + 2 * MARGIN) / s) + 2; rows = Math.ceil((H + 2 * MARGIN) / s) + 2;
+  if (head.length < cols * rows) head = new Int32Array(cols * rows);
+  head.fill(-1);
+  for (let i = 0; i < n; i++) {
+    const c = cell(X[i], Y[i]);
+    next[i] = head[c]; head[c] = i;
+  }
+}
+const cell = (x, y) => clamp((y + MARGIN) / CFG.reach | 0, 1, rows - 2) * cols + clamp((x + MARGIN) / CFG.reach | 0, 1, cols - 2);
+
+// Двойная плотность (Clavet и др., 2005): вода держит объём, стягивается в капли и струйки
+function relax() {
+  const h = CFG.reach, h2 = h * h;
+  for (let i = 0; i < n; i++) {
+    const c = cell(X[i], Y[i]);
+    let m = 0, rho = 0, rhoNear = 0;
+    for (let gy = -cols; gy <= cols; gy += cols) for (let gx = -1; gx <= 1; gx++) {
+      for (let j = head[c + gy + gx]; j >= 0; j = next[j]) {
+        if (j === i) continue;
+        const dx = X[j] - X[i], dy = Y[j] - Y[i], d2 = dx * dx + dy * dy;
+        if (d2 >= h2 || m >= nearIdx.length) continue;
+        const q = 1 - Math.sqrt(d2) / h;
+        nearIdx[m] = j; nearQ[m++] = q;
+        rho += q * q; rhoNear += q * q * q;
+      }
+    }
+    if (!m) continue;
+    const p = clamp(CFG.stiff * (rho - CFG.rest), -0.075, 1.2), pn = CFG.near * rhoNear;
+    let sx = 0, sy = 0;
+    for (let k = 0; k < m; k++) {
+      const j = nearIdx[k], q = nearQ[k];
+      let dx = X[j] - X[i], dy = Y[j] - Y[i];
+      let d = len(dx, dy);
+      if (d < 0.01) { dx = rand(-1, 1); dy = rand(-1, 1); d = len(dx, dy) || 1; }
+      dx /= d; dy /= d;
+      const move = Math.min(1.5, (p * q + pn * q * q) * 0.5);
+      X[j] += dx * move; Y[j] += dy * move;
+      sx -= dx * move; sy -= dy * move;
+      // вязкость: соседи выравнивают скорости
+      const f = CFG.viscosity * q, ax = (VX[j] - VX[i]) * f * DT, ay = (VY[j] - VY[i]) * f * DT;
+      X[i] += ax; Y[i] += ay; X[j] -= ax; Y[j] -= ay;
+    }
+    X[i] += sx; Y[i] += sy;
+  }
+}
+
+// Расстояние до скруглённого поля и направление наружу
+const wall = { d: 0, nx: 0, ny: 0 };
+function toBox(x, y) {
+  const hw = box.w / 2, hh = box.h / 2, cx = x - box.x - hw, cy = y - box.y - hh;
+  const qx = Math.abs(cx) - hw + box.r, qy = Math.abs(cy) - hh + box.r;
+  const sx = cx < 0 ? -1 : 1, sy = cy < 0 ? -1 : 1;
+  if (qx > 0 && qy > 0) {
+    const l = len(qx, qy) || 1;
+    wall.d = l - box.r; wall.nx = sx * qx / l; wall.ny = sy * qy / l;
+  } else if (qx > qy) { wall.d = qx - box.r; wall.nx = sx; wall.ny = 0; }
+  else { wall.d = qy - box.r; wall.nx = 0; wall.ny = sy; }
+}
+
+const SKIN = 2;          // вода лежит чуть выше стенки, иначе край капли уходил бы внутрь
+function step() {
+  time += DT;
+  if (on) { pour(); dry = 0; }
+  else if ((dry += DT) > CFG.dryAfter && n) drop(Math.random() * n | 0);   // оставшаяся лужица высыхает
+  for (let i = 0; i < n; i++) {
+    VY[i] += CFG.gravity * DT;
+    toBox(X[i], Y[i]);
+    if (wall.d < 8) { VX[i] -= wall.nx * CFG.cling * DT; VY[i] -= wall.ny * CFG.cling * DT; }
+    const v = len(VX[i], VY[i]);
+    if (v > 1500) { VX[i] *= 1500 / v; VY[i] *= 1500 / v; }
+    PX[i] = X[i]; PY[i] = Y[i];
+    X[i] += VX[i] * DT; Y[i] += VY[i] * DT;
+  }
+  hash();
+  relax();
+  moveHand();
+  for (let i = n - 1; i >= 0; i--) {
+    toBox(X[i], Y[i]);
+    if (wall.d < SKIN) {
+      X[i] += wall.nx * (SKIN - wall.d); Y[i] += wall.ny * (SKIN - wall.d);
+      const tx = -wall.ny, ty = wall.nx, slip = ((X[i] - PX[i]) * tx + (Y[i] - PY[i]) * ty) * 0.012;
+      X[i] -= tx * slip; Y[i] -= ty * slip;               // трение о стенку
+    }
+    const vx = (X[i] - PX[i]) / DT, vy = (Y[i] - PY[i]) / DT;
+    // пена появляется там, где вода резко меняет скорость
+    const jolt = len(vx - VX[i], vy - VY[i]);
+    FOAM[i] = Math.min(1, FOAM[i] * 0.975 + Math.max(0, jolt - 90) * 0.0016);
+    if (jolt > 150 && VY[i] > 450 && wall.d < 45 && Math.random() < CFG.splash) {   // брызги
+      VX[i] = rand(-260, 260); VY[i] = -rand(140, 470);
+      X[i] += VX[i] * 0.05; Y[i] = Math.min(Y[i], box.y - 34); FOAM[i] = 0.6;
+      continue;
+    }
+    VX[i] = vx; VY[i] = vy;
+    if (Y[i] > H + 25 || X[i] < -60 || X[i] > W + 60) drop(i);
+  }
+}
+
+// ---------- Рука: нажимать не нужно ----------
+const hand = { x: 0, y: 0, tx: 0, ty: 0, known: false, wet: 0 };
+function moveHand() {
+  hand.wet = Math.max(0, hand.wet - DT * 6);
+  if (!hand.known) return;
+  const k = 0.35, x0 = hand.x, y0 = hand.y;
+  hand.x += clamp((hand.tx - x0) * k, -14, 14); hand.y += clamp((hand.ty - y0) * k, -14, 14);
+  const mx = hand.x - x0, my = hand.y - y0, R = CFG.hand;
+  for (let i = 0; i < n; i++) {
+    let dx = X[i] - hand.x, dy = Y[i] - hand.y;
+    const d = len(dx, dy);
+    if (d >= R) continue;
+    dx /= d || 1; dy /= d || 1;
+    X[i] = hand.x + dx * R + mx * 0.15; Y[i] = hand.y + dy * R + my * 0.15;
+    hand.wet = 1;
+  }
+}
+addEventListener('pointermove', e => {
+  hand.tx = e.clientX; hand.ty = e.clientY;
+  if (!hand.known) { hand.x = hand.tx; hand.y = hand.ty; hand.known = true; }
+});
+const leave = () => { hand.known = false; };
+document.documentElement.addEventListener('pointerleave', leave);
+addEventListener('pointercancel', leave);
+addEventListener('pointerup', e => { if (e.pointerType !== 'mouse') leave(); });
+
+// ---------- Отрисовка: частицы сливаются в сплошную воду ----------
+const gl = canvas.getContext('webgl2', { antialias: false });
+if (!gl) document.querySelector('textarea').placeholder = 'Для воды нужен браузер с WebGL 2';
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, '#version 300 es\nprecision highp float;\n' + src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  return p;
+}
+let blobs, surface, uSize, tex, target, data, floatTarget = false;
+function initGL() {
+  floatTarget = !!gl.getExtension('EXT_color_buffer_float');
+  blobs = program(`
+    layout(location=0) in vec3 a; uniform vec2 size; out float foam;
+    void main(){ gl_Position = vec4(a.x/size.x*2.-1., 1.-a.y/size.y*2., 0, 1); gl_PointSize = ${CFG.blob.toFixed(1)}; foam = a.z; }`, `
+    in float foam; out vec4 o;
+    void main(){ vec2 p = gl_PointCoord*2.-1.; float q = max(0., 1.-dot(p,p)); q = q*q*.62; o = vec4(q, q*foam, 0, 1); }`);
+  surface = program(`
+    out vec2 uv; void main(){ vec2 p = vec2(gl_VertexID&1, gl_VertexID>>1)*2.; uv = p; gl_Position = vec4(p*2.-1., 0, 1); }`, `
+    in vec2 uv; out vec4 o; uniform sampler2D t;
+    float f(vec2 d){ float v = texture(t, uv+d/vec2(textureSize(t, 0))).r; return v/(.75+v)*2.; }
+    void main(){
+      vec2 c = texture(t, uv).rg;
+      float a = smoothstep(.36, .46, c.r);
+      if (a <= 0.) { o = vec4(0); return; }
+      vec2 g = vec2(f(vec2(1.5,0))-f(vec2(-1.5,0)), f(vec2(0,1.5))-f(vec2(0,-1.5)));
+      float thick = clamp((c.r-.36)/2.2, 0., 1.);
+      vec3 n = normalize(vec3(-g*2.6, .5+thick*.25));
+      float rim = pow(1.-n.z, 1.6);
+      float spec = pow(max(dot(n, normalize(vec3(-.45,.7,.6))), 0.), 26.);
+      float foam = smoothstep(.12, .75, c.g/max(c.r, .01));
+      vec3 col = mix(vec3(.45,.78,.95), vec3(.20,.56,.86), thick);
+      float alpha = .26 + .22*thick + .5*rim;
+      col += vec3(.45,.62,.70)*rim*.75;
+      col = mix(col, vec3(.88,.94,.97), foam*.6); alpha = mix(alpha, .85, foam*.6);
+      col += spec*.8; alpha = clamp(alpha + spec*.6, 0., 1.);
+      o = vec4(min(col, 1.)*alpha, alpha)*a;
+    }`);
+  uSize = gl.getUniformLocation(blobs, 'size');
+  data = new Float32Array(N * 3);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, data.byteLength, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+  tex = gl.createTexture(); target = gl.createFramebuffer();
+}
+function sizeGL() {
+  const dpr = Math.min(2, devicePixelRatio || 1);
+  canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+  // Поле воды считаем в CSS-пикселях, без учёта dpr: оно гладкое, лишняя чёткость не видна
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  if (floatTarget) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16F, W, H, 0, gl.RG, gl.HALF_FLOAT, null);
+  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, W, H, 0, gl.RG, gl.UNSIGNED_BYTE, null);
+  for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, gl.LINEAR);
+  for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+}
+function draw() {
+  for (let i = 0; i < n; i++) { data[i * 3] = X[i]; data[i * 3 + 1] = Y[i]; data[i * 3 + 2] = FOAM[i]; }
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, 0, n * 3);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+  gl.viewport(0, 0, W, H);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+  gl.useProgram(blobs);
+  gl.uniform2f(uSize, W, H);
+  gl.drawArrays(gl.POINTS, 0, n);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.disable(gl.BLEND);
+  gl.useProgram(surface);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+// ---------- Цикл ----------
+let last = 0, spare = 0, running = false;
+function frame(now) {
+  spare = Math.min(spare + (now - last) / 1000, 4 * DT);    // на слабой машине вода замедлится, но не зависнет
+  last = now;
+  if (spare >= DT) {
+    while (spare >= DT) { step(); spare -= DT; }
+    draw();
+  }
+  document.body.classList.toggle('hand', hand.wet > 0);
+  if (on || n) requestAnimationFrame(frame);
+  else running = false;                                    // воды нет: цикл останавливается и ничего не тратит
+}
+function start() {
+  if (running || !gl) return;
+  running = true; spare = 0;
+  requestAnimationFrame(t => { last = t; frame(t); });
+}
+
+function resize() {
+  const r = boxEl.getBoundingClientRect();
+  W = innerWidth; H = innerHeight;
+  box = { x: r.left, y: r.top, w: r.width, h: r.height, r: parseFloat(getComputedStyle(boxEl).borderTopLeftRadius) };
+  if (gl) { sizeGL(); draw(); }
+}
+// Выключение перекрывает струю, остатки воды стекают сами
+function setWater(value) {
+  on = value;
+  toggle.setAttribute('aria-pressed', on);
+  if (on) start();
+}
+toggle.addEventListener('click', () => {
+  setWater(!on);
+  localStorage.setItem('water', on ? 'on' : 'off');
+});
+addEventListener('resize', resize);
+
+document.getElementById('star').innerHTML = Array.from({ length: 12 }, (_, i) => {
+  const a = i / 12 * TAU + 0.15, r = 14 + (i % 3) * 0.8;
+  return `<path d="M17 17L${17 + Math.cos(a) * r} ${17 + Math.sin(a) * r}"/>`;
+}).join('');
+
+if (gl) initGL();
+resize();
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+setWater(!calm && localStorage.getItem('water') !== 'off');
+</script>
+</body>
+</html>
